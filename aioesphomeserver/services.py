@@ -114,7 +114,8 @@ def _decode_argument(arg: ExecuteServiceArgument, arg_type: ServiceArgType) -> A
     if arg_type is ServiceArgType.BOOL:
         return arg.bool_
     if arg_type is ServiceArgType.INT:
-        return arg.int_
+        # Clients predating API 1.3 used int32. Both proto3 fields default to 0.
+        return arg.int_ or arg.legacy_int
     if arg_type is ServiceArgType.FLOAT:
         return arg.float_
     if arg_type is ServiceArgType.STRING:

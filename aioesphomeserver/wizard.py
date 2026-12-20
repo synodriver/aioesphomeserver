@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Mapping, Sequence
 
 from aioesphomeapi.api_pb2 import DeviceWizardResponse, WizardInputSetRequest
@@ -27,11 +28,20 @@ class OnboardingWizard:
 
     def __init__(self, pages: Sequence[WizardPage]) -> None:
         self._inputs: dict[int, WizardInputField] = {}
+        roles: dict[str, tuple[str, int, int]] = {}
         for page in pages:
             if any(not 0 <= item.key <= 0xFFFFFFFF for item in page.entities) or any(
                 not 0 <= entry.key <= 0xFFFFFFFF for entry in page.inputs
             ):
                 raise ValueError("wizard keys must fit uint32")
+            for item in page.entities:
+                if not item.role:
+                    continue
+                if len(item.role) > 63 or not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", item.role):
+                    raise ValueError("wizard role must be namespace.name, up to 63 characters")
+                identity = (item.platform, item.device_id, item.key)
+                if roles.setdefault(item.role, identity) != identity:
+                    raise ValueError("wizard role cannot identify different entities")
             for entry in page.inputs:
                 if entry.key in self._inputs:
                     raise ValueError("wizard input keys must be unique")

@@ -37,6 +37,7 @@ from aioesphomeapi.api_pb2 import SubscribeHomeAssistantStatesRequest  # type: i
 from aioesphomeapi.api_pb2 import SubscribeLogsRequest  # type: ignore
 from aioesphomeapi.api_pb2 import SubscribeLogsResponse  # type: ignore
 from aioesphomeapi.api_pb2 import SubscribeStatesRequest  # type: ignore
+from aioesphomeapi.api_pb2 import UpdateCheckRequest, UpdateCheckResultRequest, UpdateCommandRequest
 from aioesphomeapi.api_pb2 import SubscribeSerialProxyIdentityRequest  # type: ignore
 from aioesphomeapi.api_pb2 import SerialProxyConfigureRequest  # type: ignore
 from aioesphomeapi.api_pb2 import SerialProxyGetModemPinsRequest  # type: ignore
@@ -49,8 +50,8 @@ from aioesphomeapi.api_pb2 import SerialProxyWriteRequest  # type: ignore
 from aioesphomeapi.api_pb2 import ZWaveProxyFrame  # type: ignore
 from aioesphomeapi.api_pb2 import ZWaveProxyRequest  # type: ignore
 from aioesphomeapi.model import (
-    SerialProxyRequestType, SerialProxyStatus, SendspinFeature,
-    SendspinPairingTokenStatus,
+    ClientFeature, SerialProxyRequestType, SerialProxyStatus, SendspinFeature,
+    SendspinPairingTokenStatus, UpdateCommand,
 )
 from aioesphomeapi.core import MESSAGE_TYPE_TO_PROTO
 from noise.connection import NoiseConnection
@@ -59,6 +60,7 @@ from noise.exceptions import NoiseInvalidMessage
 from aioesphomeserver.basic_entity import BasicEntity
 from aioesphomeserver.device_capabilities import DeviceCapabilitiesRequest
 from aioesphomeserver.outgoing_connection import _OutgoingConnectionManager
+from aioesphomeserver.update import UpdateEntity
 
 if TYPE_CHECKING:
     from asyncio import StreamReader, StreamWriter
@@ -68,16 +70,19 @@ if TYPE_CHECKING:
     from aioesphomeserver.device import Device
 
 API_VERSION_MAJOR = 1
-API_VERSION_MINOR = 19
+API_VERSION_MINOR = 21
 # ESPHome's native API uses a uint16 length on the wire.  Keep the plaintext
 # path aligned with the Noise path and the official Python client.
 MAX_MESSAGE_SIZE = 65535
 MAX_NOISE_FRAME_SIZE = 65535
+MAX_NOISE_PAYLOAD_SIZE = MAX_NOISE_FRAME_SIZE - 4 - 16  # type/length and authentication tag
 NOISE_HANDSHAKE_TIMEOUT = 10
 CLIENT_HELLO_TIMEOUT = 60
+UPDATE_CHECK_TIMEOUT = 60.0
 HOMEASSISTANT_ACTION_TIMEOUT = 30.0
 DEFAULT_MAX_CONNECTIONS = 6
 MAX_PENDING_SETUP_REQUESTS = 64
+MAX_PENDING_MESSAGES = 64
 NOISE_PROTOCOL_NAME = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 NOISE_PROLOGUE = b"NoiseAPIInit"
 PROTO_TO_MESSAGE_TYPE = {
@@ -121,6 +126,15 @@ class NativeApiConnection:
         self.subscribe_to_logs = False
         self.log_level = 0
         self.client_info = ""
+        self.client_api_version = (0, 0)
+        self.client_features = 0
+        self.disconnect_reason = 0
+        self._last_rx = 0.0
+        self._keepalive_timer: asyncio.TimerHandle | None = None
+        self._ping_task: asyncio.Task[None] | None = None
+        self._update_checks: dict[
+            int, tuple[UpdateCheckRequest, asyncio.Future[UpdateCheckResultRequest | None]]
+        ] = {}
         self.outgoing = outgoing
         self.outgoing_connection_target = False
         self.hello_received = False
@@ -134,6 +148,32 @@ class NativeApiConnection:
         self._yaml_task: asyncio.Task[None] | None = None
         self._setup_task: asyncio.Task[None] | None = None
         self._setup_queue: deque[Message] = deque()
+        self._dispatch_task: asyncio.Task[None] | None = None
+        self._pending_messages: deque[Message] = deque()
+
+    async def _dispatch_messages(self) -> None:
+        """Run business callbacks in wire order while the reader services keepalive."""
+        while self.running and self._pending_messages and not self.writer.is_closing():
+            await self.handle_message(self._pending_messages.popleft())
+
+    async def _dispatch_or_queue(self, message: Message) -> None:
+        # Control messages and replies to outstanding requests must not wait for
+        # a backend that might itself be awaiting the reply.
+        if type(message) in (
+            PingRequest, PingResponse, DisconnectRequest,
+            HomeassistantActionResponse, UpdateCheckResultRequest,
+        ):
+            await self.handle_message(message)
+            return
+        if len(self._pending_messages) >= MAX_PENDING_MESSAGES:
+            raise NativeApiProtocolError("too many pending native API messages")
+        self._pending_messages.append(message)
+        if self._dispatch_task is None or self._dispatch_task.done():
+            self._dispatch_task = asyncio.create_task(self._dispatch_messages())
+            self._dispatch_task.add_done_callback(self._worker_finished)
+        # A buffered read may complete synchronously. Give the worker a turn
+        # so a burst of small, fast commands cannot starve it and fill the queue.
+        await asyncio.sleep(0)
 
     def queue_setup_request(self, message: Message) -> None:
         """Order backend setup and dependent subscriptions without blocking Ping."""
@@ -142,22 +182,24 @@ class NativeApiConnection:
         self._setup_queue.append(message)
         if self._setup_task is None or self._setup_task.done():
             self._setup_task = asyncio.create_task(self._run_setup_requests())
-            self._setup_task.add_done_callback(self._setup_finished)
+            self._setup_task.add_done_callback(self._worker_finished)
 
     async def _run_setup_requests(self) -> None:
         while self.running and self._setup_queue:
             await self.server.handle_client_request(self, self._setup_queue.popleft())
 
-    def _setup_finished(self, task: asyncio.Task[None]) -> None:
+    def _worker_finished(self, task: asyncio.Task[None]) -> None:
         if self._setup_task is task:
             self._setup_task = None
+        if self._dispatch_task is task:
+            self._dispatch_task = None
         # stop() marks the connection stopped before cancelling the worker.
         # Cancellation while still running can come from an awaited backend
-        # task; close so pending setup cannot silently stall or be skipped.
+        # task. Close so pending requests cannot silently stall or be skipped.
         failed = self.running if task.cancelled() else task.exception() is not None
         if failed:
             # Backend errors may contain credentials; only report the failure.
-            logger.debug("Native API setup request failed")
+            logger.debug("Native API request worker failed")
             self.writer.close()
 
     async def start(self) -> None:
@@ -177,10 +219,20 @@ class NativeApiConnection:
                         raise NativeApiProtocolError("expected native API HelloRequest")
                     await self.handle_message(message)
                     break
+            loop = asyncio.get_running_loop()
+            self._last_rx = loop.time()
+            interval = device.keepalive_interval
+            self._keepalive_timer = loop.call_later(interval, self._check_idle, interval)
             while self.running:
                 message = await self.read_next_message()
                 if message is not None:
-                    await self.handle_message(message)
+                    self._last_rx = loop.time()
+                    if self._ping_task is not None and self._keepalive_timer is not None:
+                        self._keepalive_timer.cancel()
+                        self._keepalive_timer = loop.call_later(interval, self._check_idle, interval)
+                        if self._ping_task.done():
+                            self._ping_task = None
+                    await self._dispatch_or_queue(message)
         except (
             asyncio.IncompleteReadError,
             ConnectionResetError,
@@ -197,11 +249,64 @@ class NativeApiConnection:
         finally:
             await self.stop()
 
+    def _check_idle(self, interval: float) -> None:
+        """Probe idle peers without interrupting a partially read frame."""
+        if not self.running:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = self._last_rx + interval
+        now = loop.time()
+        if now < deadline:
+            self._keepalive_timer = loop.call_at(deadline, self._check_idle, interval)
+            return
+        if self._ping_task is None or self._ping_task.done():
+            self._ping_task = asyncio.create_task(self._send_ping())
+        self._keepalive_timer = loop.call_later(
+            min(1.5 * interval, 300.0), self.writer.transport.abort
+        )
+
+    async def _send_ping(self) -> None:
+        try:
+            await self.write_message(PingRequest())
+        except OSError:
+            self.writer.transport.abort()
+
+    @property
+    def can_check_updates(self) -> bool:
+        return bool(
+            self.running and self.hello_received
+            and self.client_features & ClientFeature.UPDATE_CHECKS
+            and self._noise is not None
+            and self.server.attached_device.encryption_key_bytes not in (None, bytes(32))
+        )
+
+    async def ask_update_check(self, request: UpdateCheckRequest) -> UpdateCheckResultRequest | None:
+        """Scope replies to the connection that received the request."""
+        # Size includes the encoded UTF-8 fields and the final request ID. Reject
+        # before registering a waiter so the usual retry/fallback path runs.
+        if not self.can_check_updates or request.ByteSize() > MAX_NOISE_PAYLOAD_SIZE:
+            return None
+        future: asyncio.Future[UpdateCheckResultRequest | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._update_checks[request.request_id] = (request, future)
+        try:
+            async with asyncio.timeout(UPDATE_CHECK_TIMEOUT):
+                await self.write_message(request)
+                return await future
+        except OSError:  # Includes timeout. The server can try another client.
+            return None
+        finally:
+            self._update_checks.pop(request.request_id, None)
+
     async def handle_message(self, message: "Message") -> None:
         await self.server.log(type(message).__name__)
 
         if type(message) is HelloRequest:
             self.client_info = message.client_info
+            self.client_api_version = (message.api_version_major, message.api_version_minor)
+            self.client_features = message.client_features
+            interval = self.server.attached_device.keepalive_interval
             if message.outgoing_connection_target:
                 manager = self.server._outgoing_manager
                 if (manager is not None and self._noise is not None
@@ -215,12 +320,14 @@ class NativeApiConnection:
                     api_version_minor=API_VERSION_MINOR,
                     server_info="aioesphomeserver",
                     name=self.server.attached_device.name,
+                    keepalive_interval=interval if interval != 60 else 0,
                 )
             )
             self.hello_received = True
         elif type(message) is AuthenticationRequest:
             await self.write_message(AuthenticationResponse(invalid_password=False))
         elif type(message) is DisconnectRequest:
+            self.disconnect_reason = message.reason
             await self.write_message(DisconnectResponse())
             self.running = False
         elif type(message) is SubscribeLogsRequest:
@@ -232,6 +339,15 @@ class NativeApiConnection:
             await self.server.handle_noise_key_request(self, message)
         elif type(message) is PingRequest:
             await self.write_message(PingResponse())
+        elif type(message) is PingResponse:
+            return  # Receipt already advanced the idle timer.
+        elif type(message) is UpdateCheckResultRequest:
+            pending = self._update_checks.get(message.request_id)
+            if pending is not None and self.can_check_updates:
+                request, future = pending
+                if (not future.done() and request.key == message.key
+                    and request.device_id == message.device_id):
+                    future.set_result(message)
         elif type(message) is GetTimeResponse:
             await self.server.attached_device.handle_time_response(message)
         elif type(message) is SubscribeStatesRequest:
@@ -308,7 +424,7 @@ class NativeApiConnection:
                     )
                 )
             else:
-                if len(payload) > MAX_NOISE_FRAME_SIZE - 20:
+                if len(payload) > MAX_NOISE_PAYLOAD_SIZE:
                     raise ValueError(
                         f"native API message is too large for Noise: {len(payload)} bytes"
                     )
@@ -410,11 +526,28 @@ class NativeApiConnection:
         raise NativeApiProtocolError("invalid native API varuint")
 
     async def stop(self, *, wait_closed: bool = True) -> None:
+        if self._keepalive_timer is not None:
+            self._keepalive_timer.cancel()
+            self._keepalive_timer = None
+        for _, future in self._update_checks.values():
+            if not future.done():
+                future.set_result(None)
+        self._update_checks.clear()
         if not self.running and self.writer.is_closing():
             if wait_closed:
                 await self._wait_writer_closed()
             return
         self.running = False
+        self._pending_messages.clear()
+        if self._dispatch_task is not None:
+            if self._dispatch_task is not asyncio.current_task() and not self._dispatch_task.done():
+                self._dispatch_task.cancel()
+                await asyncio.gather(self._dispatch_task, return_exceptions=True)
+            self._dispatch_task = None
+        if self._ping_task is not None and not self._ping_task.done():
+            self._ping_task.cancel()
+            await asyncio.gather(self._ping_task, return_exceptions=True)
+            self._ping_task = None
         if self._setup_task is not None:
             if self._setup_task is not asyncio.current_task():
                 self._setup_task.cancel()
@@ -465,6 +598,9 @@ class NativeApiServer(BasicEntity):
         self.bound_port: int | None = None
         self._clients: set[NativeApiConnection] = set()
         self._client_tasks: set[asyncio.Task[None]] = set()
+        self._update_tasks: dict[UpdateEntity, asyncio.Task[None]] = {}
+        self._update_commands: dict[UpdateEntity, asyncio.Task[None]] = {}
+        self._update_request_id = 0
         self._next_homeassistant_call_id = 1
         self._homeassistant_action_futures: dict[
             int, asyncio.Future[HomeassistantActionResponse]
@@ -597,6 +733,65 @@ class NativeApiServer(BasicEntity):
             if cancel_error is not None:
                 raise cancel_error
         return connection
+
+    def _start_update_command(self, entity: UpdateEntity, message: UpdateCommandRequest) -> None:
+        """Keep slow application hooks off the reader and serialize them across clients."""
+        active = self._update_commands.get(entity)
+        if not self._started.is_set() or (active is not None and not active.done()):
+            return
+
+        async def run() -> None:
+            try:
+                check = self._update_tasks.get(entity)
+                if message.command == UpdateCommand.INSTALL and check is not None:
+                    check.cancel()
+                    await asyncio.gather(check, return_exceptions=True)
+                if await entity.can_handle("client_request", message):
+                    await entity.handle("client_request", message)
+            except Exception:
+                logger.exception("Update command failed for entity %s", entity.name)
+            finally:
+                self._update_commands.pop(entity, None)
+
+        self._update_commands[entity] = asyncio.create_task(run())
+
+    def request_update_check(self, entity: UpdateEntity) -> None:
+        """Keep only the latest check, leaving the reader free to receive its reply."""
+        command = self._update_commands.get(entity)
+        if (not self._started.is_set() or entity.in_progress
+            or (command is not None and command is not asyncio.current_task() and not command.done())):
+            return
+        previous = self._update_tasks.get(entity)
+        if previous is not None:
+            previous.cancel()
+        request = UpdateCheckRequest(
+            key=entity.key, device_id=entity.device_id, manifest_url=entity.manifest_url,
+            chip_family=entity.chip_family, want_summary=entity.want_summary,
+        )
+        task = asyncio.create_task(self._check_update(entity, request))
+        self._update_tasks[entity] = task
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if self._update_tasks.get(entity) is done:
+                del self._update_tasks[entity]
+            if not done.cancelled() and done.exception() is not None:
+                logger.warning("Update check failed for entity %s", entity.key)
+
+        task.add_done_callback(finished)
+
+    async def _check_update(self, entity: UpdateEntity, request: UpdateCheckRequest) -> None:
+        if not entity.matches_update_check(request):
+            return
+        for client in tuple(self._clients):
+            self._update_request_id = self._update_request_id % 0xFFFFFFFF + 1
+            request.request_id = self._update_request_id
+            reply = await client.ask_update_check(request)
+            if not entity.matches_update_check(request):
+                return
+            if reply is not None and reply.latest_version:
+                await entity.apply_update_check(request, reply)
+                return
+        await entity.on_update_check_failed()
 
     async def handle_client_request(
         self, client: NativeApiConnection, message: "Message"
@@ -753,6 +948,13 @@ class NativeApiServer(BasicEntity):
         if voice_assistant is not None and await voice_assistant.handle_api_message(
             client, message
         ):
+            return
+        if type(message) is UpdateCommandRequest:
+            # A key can be reused by another platform or sub-device. Never broadcast INSTALL.
+            for update in self.attached_device.entities:
+                if isinstance(update, UpdateEntity) and update.matches_command(message):
+                    self._start_update_command(update, message)
+                    break
             return
         fields = message.DESCRIPTOR.fields_by_name
         if "key" in fields and "device_id" in fields:
@@ -999,6 +1201,15 @@ class NativeApiServer(BasicEntity):
             self.server = None
         self.bound_port = None
         self._started.clear()
+        updates = [
+            task for task in (*self._update_tasks.values(), *self._update_commands.values())
+            if task is not asyncio.current_task()
+        ]
+        for update in updates:
+            update.cancel()
+        if updates:
+            await asyncio.gather(*updates, return_exceptions=True)
+        self._update_commands.clear()
         clients = tuple(self._clients)
         tasks = tuple(
             task

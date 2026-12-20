@@ -33,6 +33,7 @@ from aioesphomeserver.services import SupportsResponseType
 if TYPE_CHECKING:
     from aioesphomeserver.bluetooth_proxy import BluetoothProxy
     from aioesphomeserver.crash_report import CrashReportStore
+    from aioesphomeserver.native_api_server import NativeApiServer
     from aioesphomeserver.services import ServiceArgType, ServiceArgument, UserService
     from aioesphomeserver.serial_proxy import SerialProxy
     from aioesphomeserver.sendspin import SendspinProvider
@@ -120,7 +121,11 @@ class Device:
         stored_yaml: StoredYaml | None = None,
         crash_report: CrashReportStore | None = None,
         outgoing_connection: OutgoingConnection | None = None,
+        keepalive_interval: int = 60,
     ) -> None:
+        if not isinstance(keepalive_interval, int) or not 60 <= keepalive_interval <= 3600:
+            raise ValueError("keepalive_interval must be 60..3600 whole seconds")
+        self.keepalive_interval = keepalive_interval
         self.name = _normalize_device_name(name)
         self.mac_address = mac_address or self._generate_mac_address()
         self.model = model
@@ -370,7 +375,7 @@ class Device:
     async def dump_config(self, client: Any) -> None:
         """Override to send application configuration log lines to a client."""
 
-    def _get_native_api_server(self) -> Any:
+    def _get_native_api_server(self) -> NativeApiServer:
         from aioesphomeserver.native_api_server import NativeApiServer
 
         for entity in self.entities:

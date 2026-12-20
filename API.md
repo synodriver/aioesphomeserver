@@ -118,7 +118,13 @@ await device.run(api_port=6053, web_port=None)
 
 当前实现是启动时固定 PSK；收到 `NoiseEncryptionSetKeyRequest` 会明确返回 `success=false`，并声明 `api_encryption_provisionable=false`。修改密钥后必须同步更新 Home Assistant 中的配置。密钥不应写入日志或提交到公开仓库。
 
-服务端响应 API 版本 `1.19`，支持握手、认证（当前无密码）、设备信息、设备能力、实体枚举、状态订阅、日志订阅、Ping/Pong、断开和已有实体命令。库会响应 `DeviceCapabilitiesRequest`（149）并返回 `DeviceCapabilitiesResponse`（150）；蓝牙、语音、Z-Wave 和串口能力同时写入旧版 `DeviceInfoResponse` 字段，兼容旧客户端。协议基准为 Python 3.12 环境的 `aioesphomeapi 46.28.0`。
+服务端响应 API 版本 `1.21`，协议基准为 `aioesphomeapi 46.35.1`。支持握手、认证（当前无密码）、设备信息、设备能力、实体枚举、状态订阅、日志订阅、Ping/Pong、断开和已有实体命令。库会响应 `DeviceCapabilitiesRequest`（149）并返回 `DeviceCapabilitiesResponse`（150）。蓝牙、语音、Z-Wave 和串口能力同时写入旧版 `DeviceInfoResponse` 字段，兼容旧客户端。
+
+`Device(keepalive_interval=60)` 接受 60 到 3600 的整数秒。默认值在 `HelloResponse.keepalive_interval` 中编码为 0，其他值直接发送。新版官方客户端只会调高自己的保活间隔。普通连接与主动连接共用相同的空闲检测。握手完成后，若一个间隔内没有收到完整的已知消息，服务端会发送 `PingRequest`。在额外的 `min(1.5 * keepalive_interval, 300)` 秒内仍未收到消息就关闭连接。服务端主动推送状态不会延长这个期限。
+
+每个连接按到达顺序分发普通业务消息。异步回调等待期间，收包循环仍处理 Ping/Pong、断开请求、HA 动作响应和更新代查结果。收到 Pong 仅表示连接可用，不能据此判断之前的命令已经完成。除正在执行的回调外，最多排队 64 条普通消息。超过上限会断开该连接，取消当前分发任务并丢弃排队消息。同步阻塞操作仍需交给线程或异步后端。
+
+连接对象保留 `client_api_version`、`client_features` 和 `disconnect_reason` 供后端诊断。旧客户端未发送的能力位默认为 0。上游已将 26 个实体的 `object_id` 标记为弃用，本库继续发送原有值以维持既有实体标识。
 
 Native API 单帧 payload 最大为 `65535` 字节，varuint 最多 4 字节；服务端默认接受最多 6 个并发客户端，并要求明文客户端在 60 秒内发送首个消息。超过限制或发送错误前导的连接会被关闭，入站日志只记录 protobuf 消息类型，不记录参数和二进制 payload。
 
@@ -408,7 +414,70 @@ Linux 上将 `COM3`、`COM4` 替换为实际设备路径。串口示例收到客
 
 `await device.subscribe_homeassistant_state("sensor.example", attribute="", once=False)` 注册 Home Assistant 状态订阅。注册可早于客户端连接，后续客户端订阅时仍会收到请求。响应作为 `homeassistant_state` 事件发送给设备实体，内容为完整的 `HomeAssistantStateResponse`；`once=True` 在收到首个匹配响应后移除。`await device.request_time()` 向已连接客户端发送 `GetTimeRequest`，收到的完整 `GetTimeResponse`（包括 `parsed_timezone` 和 DST 规则）作为 `time_response` 事件传给实体。示例见 `examples/homeassistant_state_time.py`。
 
-`CameraImageRequest` 是不带实体 key 的全局请求，Camera 实体通过 `on_request(single, stream)` 响应。旧版 Cover 开/关/停命令仍可使用，现代位置字段优先。设备主动连接见上文 `outgoing_connection`；在线 Noise 配网尚未实现。当前 46.28.0 协议共 191 个消息类型、913 个字段，全部消息及字段的引用入口见 [协议清单](tools/proto_46_28_inventory.md)，本轮变化及验证见 [AUDIT_46_28.md](AUDIT_46_28.md)；46.23.0 的升级历史见 [AUDIT_46_23.md](AUDIT_46_23.md)。
+`CameraImageRequest` 是不带实体 key 的全局请求，Camera 实体通过 `on_request(single, stream)` 响应。旧版 Cover 开/关/停命令仍可使用，现代位置字段优先。设备主动连接见上文 `outgoing_connection`。在线 Noise 配网尚未实现。当前协议的 193 种消息、929 个字段和 63 个 RPC 见[协议清单](tools/proto_46_35_1_inventory.md)。本轮变化和验证见[升级审计](AUDIT_46_35_1.md)。
+
+## 自定义应用更新
+
+直接继承 `UpdateEntity`，用 `device.add_entity()` 注册即可。应用自己提供当前版本、发布源和安装逻辑，无需配置 ESP32 芯片或固件清单。
+
+```python
+from aioesphomeserver import UpdateEntity
+
+
+class AppUpdate(UpdateEntity):
+    async def on_check(self) -> None:
+        await self.publish_update(latest_version="1.1.0", release_summary="新增日报")
+
+    async def on_install(self) -> None:
+        await self.publish_progress()
+        # 这里只模拟安装。实际应用应在后端确认安装成功后再报告新版本。
+        await self.publish_progress(100)
+        await self.publish_update(current_version="1.1.0", latest_version="1.1.0")
+
+
+app = AppUpdate("Python application", missing_state=True)
+app.current_version = "1.0.0"
+device.add_entity(app)
+```
+
+| 异步方法 | 行为 |
+| --- | --- |
+| `on_check()` | 收到 `CHECK` 时调用。默认在配置清单后委托客户端检查，否则重新发布现有状态。 |
+| `on_install()` | 收到 `INSTALL` 时调用。默认仅重新发布状态。覆写后应在钩子内等待后端完成安装。 |
+| `on_update_check_failed()` | 客户端代查失败时调用，应用可覆写并改用自己的版本源。 |
+| `publish_progress(progress=None)` | 发布安装中状态。省略百分比表示进度未知，数值范围为 0 到 100。达到 100 也不会自动更改版本。 |
+| `publish_update(...)` | 结束进度并发布有效状态。关键字参数包括 `current_version`、`latest_version`、`title`、`release_summary`、`release_url`。省略或传 `None` 保留原值，传空字符串清空。 |
+
+已有子类仍可覆写 `on_command(value)`，调用 `await super().on_command(value)` 即可进入上述分发。
+如果安装钩子返回、异常退出或被取消时仍处于安装中，基类清除进度，保留应用最后确认的版本。
+服务端按更新实体类型、`device_id` 和 `key` 定位检查或安装命令的接收方。不同子设备可以复用相同的更新实体 key。没有匹配项时忽略命令。服务端在后台执行 Native API 更新命令，钩子运行期间忽略同一实体的新命令。发起命令的客户端断线不会中断安装，服务端停止会取消并等待任务结束。
+实际部署时请启用 Noise，并由后端验证安装来源。库不会接收、执行或刷写固件。
+
+运行 `python -m examples.application_update` 可用官方客户端完整体验检查、安装进度和版本变化。[示例](examples/application_update.py)只更改内存中的版本，不修改 Python 环境。
+
+### 客户端代查固件更新
+
+在已有的 Noise 设备上添加更新实体。清单地址会发给代查客户端，请使用可信且不含凭据的地址。
+
+```python
+from aioesphomeserver import UpdateEntity
+
+firmware = UpdateEntity(
+    "Firmware", missing_state=True,
+    manifest_url="https://example.org/stable/manifest.json",
+    chip_family="ESP32", want_summary=True,
+)
+firmware.current_version = "1.0.0"
+device.add_entity(firmware)
+```
+
+客户端可调用 `client.update_command(key, UpdateCommand.CHECK, device_id=0)`。设备也可在服务启动后于事件循环中调用 `firmware.request_update_check()`，该方法立即返回。检查由命令或应用触发，无内置轮询。未配置清单时，原有 `on_command()` 行为不变。
+
+服务端只向具有非零 PSK 的 Noise 会话中、通过 `HelloRequest.client_features` 声明 `ClientFeature.UPDATE_CHECKS` 的客户端发送 `UpdateCheckRequest`（165）。客户端读取清单并按 `chip_family` 选择构建。只有原连接返回、且 `key`、`device_id`、`request_id` 都匹配的最新 `UpdateCheckResultRequest`（166）才会被采用。切换清单或进入安装状态后会丢弃旧结果。
+
+成功后通过 `UpdateStateResponse` 发布版本、标题、发布页和可选的发布说明。默认 `want_summary=True`。设为 False 时实体不保存说明，代查客户端仍可能显示自身缓存的说明。实体的 `firmware_url` 由清单地址和 `firmware_path` 合成，仅供展示。它与发布页 `release_url` 分开保存。安装由应用实现，必须独立获取和验证可信清单，不能用代查结果决定刷写地址。
+
+收到空版本、断线或单个客户端等待超过 60 秒后会尝试其他符合条件的连接。包含请求编号的 `UpdateCheckRequest` 编码后超过 Noise 载荷上限 65,515 字节时也按代查失败处理。均不可用时调用一次异步钩子 `on_update_check_failed()`，默认保留并重新发布已有状态，应用可覆写以自行检查。运行 `python -m examples.update_check` 可通过本机 HTTP 清单和官方客户端验证完整流程，无需外网和硬件。
 
 ## 46.23.0 新能力
 
@@ -418,6 +487,9 @@ Linux 上将 `COM3`、`COM4` 替换为实际设备路径。串口示例收到客
 `DeviceWizardRequest`（156）/`DeviceWizardResponse`（157）。`pages` 使用官方模型
 `WizardPage`、`WizardEntityField`、`WizardInputField`、`WizardEntityFilter`，支持标题、说明、
 本机实体、子设备 ID、单选/多选输入和实体过滤器；翻译占位符原样发送。
+实体可填写 `platform`（如 `switch`）和稳定的 `role`（如 `demo.relay`）。客户端以
+`(platform, device_id, key)` 区分实体。同一实体可跨页重复，两个不同的实体不能共用同一角色。
+角色最长 63 个字符，格式为 `[a-z0-9_]+\.[a-z0-9_]+`。两个字段都属于向导 JSON，版本仍为 1。
 向导编码为版本 1 JSON 的单个 zstd frame，构造时检查客户端 1 MiB 解压限制；完整 protobuf
 响应最多 65515 字节，为 Noise 元数据和认证标签预留 20 字节，明文连接使用同一上限。
 
@@ -496,7 +568,7 @@ device = Device(
 只有末块 `done=True`。EHY1 格式为 magic `EHY1`、小端 uint32 文件数量；每个文件依次为
 小端 uint16 路径 UTF-8 字节数、路径、小端 uint32 内容字节数、内容。
 每连接独立传输，传输中重复请求忽略，写入遵循 backpressure，断线取消，不阻塞 Ping。
-46.23.0 官方客户端尚无 `get_yaml()` 高层方法，示例使用连接的消息收集接口。
+官方客户端可在确认 `caps.store_yaml.supported` 后调用 `await client.get_yaml(timeout=60)`，得到合并后的压缩字节，仍需 zstd 解压并解析 EHY1。
 
 完整服务端及官方客户端示例：
 
@@ -626,8 +698,7 @@ finally:
 
 上游 `InfraredRFReceiveEvent.timings` 的 std::span 注解不改变 Python wire 数据。
 `probe_on_announce`、共享 zeroconf listener、`send_keepalive_now()` 和重连日志属于客户端行为，
-服务端继续按现有协议响应 Ping。运行依赖最低 aioesphomeapi 调整为 46.28.0，
-zeroconf 最低版本跟随上游升至 0.152.0；`requirements.txt` 使用已验证的 0.154.0。
+服务端继续响应 Ping。当前运行依赖为 `aioesphomeapi>=46.35.1`、`zeroconf>=0.152.1,<2`，Python 3.14 以下还需要 `backports.zstd>=1.7.0`。
 
 日志订阅遵循客户端请求的 `level`，级别为 0 时取消该连接的日志推送。请求 `dump_config` 时调用 `Device.dump_config(client)`，应用可覆写并通过 `await client.log(level, text)` 发送安全的配置摘要；默认实现不输出配置。
 

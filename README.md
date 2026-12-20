@@ -22,9 +22,11 @@ Allow your Python program to show up to Home Assistant as an ESPHome device.
   - Alarm control panel, Date, DateTime, Time, Update, Event
   - Camera, Infrared, Radio frequency
 * Bluetooth proxy abstraction with an optional Bleak backend example
-* Native API 1.19 with `aioesphomeapi>=46.28.0`, including serial and Z-Wave proxies
+* Native API 1.21 with `aioesphomeapi>=46.35.1`, including serial and Z-Wave proxies
+* Configurable idle keepalive and [client-assisted firmware checks](examples/update_check.py) over Noise
+* [Application update hooks](examples/application_update.py) for version checks, installation and progress reporting
 * Action and argument descriptions/examples, optional flags and textual defaults
-* Onboarding wizard descriptions and runtime Home Assistant entity selections
+* Onboarding wizard entity roles, platforms and runtime Home Assistant entity selections
 * Sendspin pairing token backend hooks over Noise-encrypted connections
 * Explicit configuration export using the ESPHome EHY1/zstd YAML format
 * Backend-neutral ESPHome Voice Assistant protocol support

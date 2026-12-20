@@ -1,9 +1,25 @@
 import asyncio
 
 from aioesphomeapi import APIClient
+from aioesphomeapi.api_pb2 import ExecuteServiceArgument, ExecuteServiceRequest
 from aioesphomeapi.model import SupportsResponseType
 
 from aioesphomeserver import Device, NativeApiServer, ServiceArgument
+
+
+def test_service_accepts_legacy_integer_and_prefers_modern_nonzero_value() -> None:
+    async def run() -> None:
+        values: list[int] = []
+        service = Device("legacy").add_service("count", values.append, arguments={"value": int})
+        for arg in (
+            ExecuteServiceArgument(legacy_int=-42),
+            ExecuteServiceArgument(int_=5, legacy_int=6),
+            ExecuteServiceArgument(),
+        ):
+            await service.execute(ExecuteServiceRequest(key=service.key, args=[arg]), None)
+        assert values == [-42, 5, 0]
+
+    asyncio.run(run())
 
 
 async def _wait_for(predicate, timeout=2.0):
